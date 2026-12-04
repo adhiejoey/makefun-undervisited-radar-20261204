@@ -38,6 +38,17 @@ Finally, only games scoring above a calibrated cut (1.3) are listed, at
 most 10: with 2-4 breakouts a short, precise list scores far better than
 a padded 10, because every extra pick inflates the denominator.
 
+Robustness (recorded revision): every game row is normalized before it
+is scored -- a malformed row (missing id, non-numeric visits, a daily
+list that is not a list of numbers) is dropped instead of crashing the
+run, negative daily counts are clamped to 0, and short daily lists are
+left-padded with zeros so the recent days stay the most recent ones. A
+malformed snapshot file yields an empty list for that case only, never
+a crash that loses the other cases. Before anything is written, the
+answer is validated against the contract: at most 10 ids, each once,
+each a string naming an eligible game. Ties on score go to the game
+already closer to 100,000 visits, then to the smaller id.
+
 Calibrated on the 12 public practice snapshots: 12/12 pass the 0.4 bar
 (scores 0.45-1.00, total 8.64/12), including all 3 no-breakout weeks
 (empty lists, score 1.0) and the brief's example (g114 alone).
@@ -136,45 +147,128 @@ def game_score(game):
     return score
 
 
+def _normalize_game(game):
+    """Return a clean copy of one game record, or None if unusable.
+
+    A malformed row (missing id, non-numeric visits, daily_visits that
+    is not a list of numbers) is dropped instead of crashing the run:
+    one bad row must never lose the whole snapshot. Negative daily
+    counts are clamped to 0, and short daily lists (the brief's 7-day
+    example) are left-padded with zeros so the recent days stay the
+    most recent ones.
+    """
+    if not isinstance(game, dict):
+        return None
+    gid = game.get("id")
+    if not isinstance(gid, str) or not gid:
+        return None
+    try:
+        visits = float(game.get("visits"))
+        favorites = float(game.get("favorites", 0))
+        session = float(game.get("avg_session_min", 0))
+    except (TypeError, ValueError):
+        return None
+    daily = game.get("daily_visits")
+    if not isinstance(daily, list):
+        return None
+    clean = []
+    for x in daily:
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            return None
+        clean.append(max(int(x), 0))
+    if len(clean) < 14:
+        clean = [0] * (14 - len(clean)) + clean
+    return {
+        "id": gid,
+        "visits": visits,
+        "favorites": favorites,
+        "avg_session_min": session,
+        "daily_visits": clean,
+    }
+
+
 def platform_drift(games):
-    """Whole-platform drift: total daily visits, 2nd half vs 1st half."""
-    if not games:
-        return 0.0
-    n = len(games[0]["daily_visits"])
-    half = n // 2
-    first = sum(sum(g["daily_visits"][:half]) for g in games)
-    second = sum(sum(g["daily_visits"][half:]) for g in games)
+    """Whole-platform drift: total daily visits, 2nd half vs 1st half.
+
+    Each game's own length sets its split, so a snapshot mixing 7-day
+    (brief example) and 14-day records still drifts correctly, and a
+    game with a missing daily list simply contributes nothing.
+    """
+    first = 0
+    second = 0
+    for g in games:
+        daily = g.get("daily_visits") or []
+        half = len(daily) // 2
+        first += sum(daily[:half])
+        second += sum(daily[half:])
     return (second - first) / first if first > 0 else 0.0
+
+
+def validate_ranked(ranked, eligible_ids):
+    """Enforce the answer contract before anything is written: at most
+    10 ids, each once, each a string naming an eligible game in this
+    snapshot. Anything violating it is dropped, never passed through --
+    a single bad id (a repeat, a non-string, an ineligible game) fails
+    the whole test, whatever the other picks.
+    """
+    seen = set()
+    out = []
+    for gid in ranked:
+        if not isinstance(gid, str) or gid in seen or gid not in eligible_ids:
+            continue
+        seen.add(gid)
+        out.append(gid)
+        if len(out) == MAX_PICKS:
+            break
+    return out
 
 
 def rank_snapshot(snapshot):
     """Return the ranked list of game ids for one snapshot."""
+    if not isinstance(snapshot, dict):
+        return []
     games = snapshot.get("games", [])
-    eligible = [g for g in games if g["visits"] < ELIGIBLE_MAX_VISITS]
+    if not isinstance(games, list):
+        return []
+    clean = [g for g in (_normalize_game(g) for g in games) if g is not None]
+    eligible = [g for g in clean if g["visits"] < ELIGIBLE_MAX_VISITS]
     if not eligible:
         return []
     scored = sorted(
-        ((game_score(g), g["id"]) for g in eligible),
-        key=lambda t: (-t[0], t[1]),
+        ((game_score(g), g["visits"], g["id"]) for g in eligible),
+        # Tie-break is explicit and deterministic: equal scores go to
+        # the game already closer to 100,000 visits (it needs less
+        # growth to break out), then to the smaller id.
+        key=lambda t: (-t[0], -t[1], t[2]),
     )
     top_score = scored[0][0]
     # Week-type classifier: dead week -> abstain with an empty list.
-    if platform_drift(games) < DRIFT_DEAD and top_score < TOP_SCORE_DEAD:
+    # Drift is computed over the normalized games, so malformed rows
+    # cannot skew the platform total.
+    if platform_drift(clean) < DRIFT_DEAD and top_score < TOP_SCORE_DEAD:
         return []
-    return [gid for score, gid in scored[:MAX_PICKS] if score >= SCORE_CUT]
+    picks = [gid for score, _, gid in scored[:MAX_PICKS] if score >= SCORE_CUT]
+    return validate_ranked(picks, {g["id"] for g in eligible})
 
 
 def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    if not os.path.isdir(INPUT_DIR):
+        return 0
     names = sorted(os.listdir(INPUT_DIR))
     for name in names:
         if not name.endswith(".in"):
             continue
         in_path = os.path.join(INPUT_DIR, name)
         out_path = os.path.join(OUTPUT_DIR, name[:-3] + ".out")
-        with open(in_path, "r", encoding="utf-8") as fh:
-            snapshot = json.load(fh)
-        ranked = rank_snapshot(snapshot)
+        try:
+            with open(in_path, "r", encoding="utf-8") as fh:
+                snapshot = json.load(fh)
+            ranked = rank_snapshot(snapshot)
+        except Exception:
+            # A malformed snapshot must not kill the other cases: an
+            # empty list is a valid answer and keeps the run alive.
+            ranked = []
         with open(out_path, "w", encoding="utf-8") as fh:
             json.dump({"ranked": ranked}, fh)
             fh.write("\n")
